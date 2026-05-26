@@ -3,11 +3,14 @@ package edit
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/weave-agent/weave/sdk"
@@ -30,31 +33,32 @@ type tool struct {
 }
 
 var (
-	sandboxerMu sync.RWMutex
-	sandboxer   sdk.Sandboxer
+	guardianMu sync.RWMutex
+	guardian   sdk.Guardian
+	requestSeq atomic.Uint64
 )
 
-func setSandboxer(s sdk.Sandboxer) {
-	sandboxerMu.Lock()
-	sandboxer = s
-	sandboxerMu.Unlock()
+func setGuardian(g sdk.Guardian) {
+	guardianMu.Lock()
+	guardian = g
+	guardianMu.Unlock()
 }
 
-func getSandboxer() sdk.Sandboxer {
-	sandboxerMu.RLock()
+func getGuardian() sdk.Guardian {
+	guardianMu.RLock()
 
-	s := sandboxer
+	g := guardian
 
-	sandboxerMu.RUnlock()
+	guardianMu.RUnlock()
 
-	return s
+	return g
 }
 
 func init() {
 	sdk.OnBusReady(func(bus sdk.Bus) {
-		bus.On("sandbox.registered", func(ev sdk.Event) error {
-			if s, ok := ev.Payload.(sdk.Sandboxer); ok {
-				setSandboxer(s)
+		bus.On(sdk.GuardianRegisteredTopic, func(ev sdk.Event) error {
+			if g, ok := ev.Payload.(sdk.Guardian); ok {
+				setGuardian(g)
 			}
 
 			return nil
@@ -67,6 +71,79 @@ func init() {
 			fileMutex: sdk.GetFileMutex(),
 		}, nil
 	})
+}
+
+func newRequestID(prefix string) string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return prefix + "-" + hex.EncodeToString(b[:])
+	}
+
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), requestSeq.Add(1))
+}
+
+func guardianRequest(path string) sdk.GuardianRequest {
+	return sdk.GuardianRequest{
+		ID:          newRequestID("edit-guardian"),
+		ToolName:    "edit",
+		Action:      sdk.GuardianActionWrite,
+		Path:        path,
+		Description: "Edit file content",
+		Metadata: map[string]any{
+			"operation": "edit",
+		},
+	}
+}
+
+func checkGuardian(ctx context.Context, path string) *sdk.ToolResult {
+	req := guardianRequest(path)
+
+	g := getGuardian()
+	if g == nil {
+		return nil
+	}
+
+	decision, err := g.Decide(ctx, req)
+	if err != nil {
+		return &sdk.ToolResult{Content: "guardian: " + err.Error(), IsError: true}
+	}
+
+	switch decision.Action {
+	case sdk.GuardianDecisionAllow:
+		return nil
+	case sdk.GuardianDecisionBlock:
+		return &sdk.ToolResult{Content: formatGuardianBlock(req, decision), IsError: true}
+	default:
+		decision.Action = sdk.GuardianDecisionBlock
+		if decision.Reason == "" {
+			decision.Reason = "guardian returned unresolved approval decision"
+		}
+
+		return &sdk.ToolResult{Content: formatGuardianBlock(req, decision), IsError: true}
+	}
+}
+
+func formatGuardianBlock(req sdk.GuardianRequest, decision sdk.GuardianDecision) string {
+	var b strings.Builder
+
+	b.WriteString("guardian: blocked")
+	b.WriteString("\naction: ")
+	b.WriteString(string(req.Action))
+
+	rule := decision.Profile
+	if rule == "" {
+		rule = decision.MatchedGrantID
+	}
+	if rule != "" {
+		b.WriteString("\nrule: ")
+		b.WriteString(rule)
+	}
+	if decision.Reason != "" {
+		b.WriteString("\nreason: ")
+		b.WriteString(decision.Reason)
+	}
+
+	return b.String()
 }
 
 func (t *tool) Name() string { return "edit" }
@@ -112,7 +189,7 @@ func (t *tool) Definition() sdk.ToolDef {
 	}
 }
 
-func (t *tool) Execute(_ context.Context, args map[string]any) (sdk.ToolResult, error) {
+func (t *tool) Execute(ctx context.Context, args map[string]any) (sdk.ToolResult, error) {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return sdk.ToolResult{Content: "error: path is required", IsError: true}, nil
@@ -122,10 +199,6 @@ func (t *tool) Execute(_ context.Context, args map[string]any) (sdk.ToolResult, 
 
 	if t.fileMutex != nil {
 		defer t.fileMutex.Lock(path)()
-	}
-
-	if s := getSandboxer(); s != nil && !s.AllowWrite(path) {
-		return sdk.ToolResult{Content: "sandbox: write denied — path is protected", IsError: true}, nil
 	}
 
 	editsRaw, ok := args[ParamEdits].([]any)
@@ -178,6 +251,11 @@ func (t *tool) Execute(_ context.Context, args map[string]any) (sdk.ToolResult, 
 	})
 	if err != nil {
 		return sdk.ToolResult{Content: fmt.Sprintf("error: generating diff: %s", err), IsError: true}, nil
+	}
+
+	guardianErr := checkGuardian(ctx, path)
+	if guardianErr != nil {
+		return *guardianErr, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { //nolint:gosec // G301: 0755 is intentional for created directories

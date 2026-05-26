@@ -5,7 +5,7 @@ go 1.26.2
 require (
 	github.com/pmezard/go-difflib v1.0.0
 	github.com/stretchr/testify v1.11.1
-	github.com/weave-agent/weave v0.0.6
+	github.com/weave-agent/weave v0.0.8
 	golang.org/x/text v0.37.0
 )
 

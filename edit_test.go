@@ -332,83 +332,142 @@ func TestExecuteTruncation(t *testing.T) {
 	assert.Contains(t, result.Content, "output truncated")
 }
 
-func TestExecuteSandboxDenied(t *testing.T) {
-	tool := &tool{}
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "protected.txt")
-	require.NoError(t, os.WriteFile(path, []byte("original"), 0o644))
+func TestGuardianRequest(t *testing.T) {
+	req := guardianRequest("/tmp/edit-me.txt")
 
-	sb := &testSandboxer{
-		allowWriteFn: func(p string) bool { return false },
+	assert.NotEmpty(t, req.ID)
+	assert.Contains(t, req.ID, "edit-guardian-")
+	assert.Equal(t, "edit", req.ToolName)
+	assert.Equal(t, sdk.GuardianActionWrite, req.Action)
+	assert.Equal(t, "/tmp/edit-me.txt", req.Path)
+	assert.Equal(t, "Edit file content", req.Description)
+	assert.Equal(t, "edit", req.Metadata["operation"])
+}
+
+func TestExecuteWithGuardian(t *testing.T) {
+	origGuardian := getGuardian()
+
+	t.Cleanup(func() {
+		setGuardian(origGuardian)
+	})
+
+	tests := []struct {
+		name      string
+		guardian  func(*testing.T) sdk.Guardian
+		wantError bool
+		wantText  string
+		wantFile  string
+	}{
+		{
+			name: "allow decision permits edit",
+			guardian: func(t *testing.T) sdk.Guardian {
+				return &testGuardian{
+					decideFn: func(_ context.Context, req sdk.GuardianRequest) (sdk.GuardianDecision, error) {
+						assert.Equal(t, "edit", req.ToolName)
+						assert.Equal(t, sdk.GuardianActionWrite, req.Action)
+						assert.Equal(t, "edit", req.Metadata["operation"])
+
+						return sdk.GuardianDecision{RequestID: req.ID, Action: sdk.GuardianDecisionAllow}, nil
+					},
+				}
+			},
+			wantText: "-original",
+			wantFile: "modified",
+		},
+		{
+			name: "block decision returns guardian error",
+			guardian: func(*testing.T) sdk.Guardian {
+				return &testGuardian{
+					decideFn: func(_ context.Context, req sdk.GuardianRequest) (sdk.GuardianDecision, error) {
+						return sdk.GuardianDecision{
+							RequestID: req.ID,
+							Action:    sdk.GuardianDecisionBlock,
+							Profile:   "strict",
+							Reason:    "protected path",
+						}, nil
+					},
+				}
+			},
+			wantError: true,
+			wantText:  "guardian: blocked",
+			wantFile:  "original",
+		},
+		{
+			name: "ask decision fails closed",
+			guardian: func(*testing.T) sdk.Guardian {
+				return &testGuardian{
+					decideFn: func(_ context.Context, req sdk.GuardianRequest) (sdk.GuardianDecision, error) {
+						return sdk.GuardianDecision{RequestID: req.ID, Action: sdk.GuardianDecisionAsk}, nil
+					},
+				}
+			},
+			wantError: true,
+			wantText:  "guardian returned unresolved approval decision",
+			wantFile:  "original",
+		},
+		{
+			name:     "missing guardian permits edit",
+			wantText: "-original",
+			wantFile: "modified",
+		},
 	}
-	setSandboxer(sb)
 
-	t.Cleanup(func() { setSandboxer(nil) })
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var guardian sdk.Guardian
+			if tt.guardian != nil {
+				guardian = tt.guardian(t)
+			}
 
-	result, err := tool.Execute(context.Background(), map[string]any{
+			setGuardian(guardian)
+
+			path := filepath.Join(t.TempDir(), "target.txt")
+			require.NoError(t, os.WriteFile(path, []byte("original"), 0o644))
+
+			result, err := (&tool{}).Execute(context.Background(), map[string]any{
+				"path": path,
+				"edits": []any{
+					map[string]any{"oldText": "original", "newText": "modified"},
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantError, result.IsError)
+			assert.Contains(t, result.Content, tt.wantText)
+
+			data, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.Equal(t, tt.wantFile, string(data))
+		})
+	}
+}
+
+func TestExecuteGuardianDenialPreservesNewFileAbsence(t *testing.T) {
+	origGuardian := getGuardian()
+
+	t.Cleanup(func() {
+		setGuardian(origGuardian)
+	})
+
+	setGuardian(&testGuardian{
+		decideFn: func(_ context.Context, req sdk.GuardianRequest) (sdk.GuardianDecision, error) {
+			return sdk.GuardianDecision{RequestID: req.ID, Action: sdk.GuardianDecisionBlock, Reason: "blocked by policy"}, nil
+		},
+	})
+
+	path := filepath.Join(t.TempDir(), "newdir", "target.txt")
+
+	result, err := (&tool{}).Execute(context.Background(), map[string]any{
 		"path": path,
 		"edits": []any{
-			map[string]any{"oldText": "original", "newText": "modified"},
+			map[string]any{"oldText": "", "newText": "created"},
 		},
 	})
 	require.NoError(t, err)
 	assert.True(t, result.IsError)
-	assert.Contains(t, result.Content, "sandbox: write denied")
+	assert.Contains(t, result.Content, "guardian: blocked")
 
-	data, readErr := os.ReadFile(path)
-	require.NoError(t, readErr)
-	assert.Equal(t, "original", string(data))
-}
-
-func TestExecuteSandboxAllowed(t *testing.T) {
-	tool := &tool{}
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "allowed.txt")
-	require.NoError(t, os.WriteFile(path, []byte("hello"), 0o644))
-
-	sb := &testSandboxer{
-		allowWriteFn: func(p string) bool { return true },
-	}
-	setSandboxer(sb)
-
-	t.Cleanup(func() { setSandboxer(nil) })
-
-	result, err := tool.Execute(context.Background(), map[string]any{
-		"path": path,
-		"edits": []any{
-			map[string]any{"oldText": "hello", "newText": "world"},
-		},
-	})
-	require.NoError(t, err)
-	assert.False(t, result.IsError)
-	assert.Contains(t, result.Content, "-hello")
-	assert.Contains(t, result.Content, "+world")
-
-	data, readErr := os.ReadFile(path)
-	require.NoError(t, readErr)
-	assert.Equal(t, "world", string(data))
-}
-
-func TestExecuteSandboxNil(t *testing.T) {
-	tool := &tool{}
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "nosandbox.txt")
-	require.NoError(t, os.WriteFile(path, []byte("before"), 0o644))
-
-	setSandboxer(nil)
-
-	result, err := tool.Execute(context.Background(), map[string]any{
-		"path": path,
-		"edits": []any{
-			map[string]any{"oldText": "before", "newText": "after"},
-		},
-	})
-	require.NoError(t, err)
-	assert.False(t, result.IsError)
-
-	data, readErr := os.ReadFile(path)
-	require.NoError(t, readErr)
-	assert.Equal(t, "after", string(data))
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr))
 }
 
 func TestExecuteWithoutReadFails(t *testing.T) {
@@ -553,35 +612,24 @@ func (m *mockFileTracker) GetReadTime(path string) (time.Time, bool) {
 	return t, ok
 }
 
-// testSandboxer is a minimal Sandboxer for edit-tool tests.
-type testSandboxer struct {
-	allowWriteFn func(string) bool
-	allowReadFn  func(string) bool
-	wrapFn       func(cmd, dir string) (string, error)
+type testGuardian struct {
+	decideFn func(context.Context, sdk.GuardianRequest) (sdk.GuardianDecision, error)
 }
 
-func (ts *testSandboxer) WrapCommand(cmd, dir string) (string, error) {
-	if ts.wrapFn != nil {
-		return ts.wrapFn(cmd, dir)
+func (tg *testGuardian) Decide(ctx context.Context, req sdk.GuardianRequest) (sdk.GuardianDecision, error) {
+	if tg.decideFn == nil {
+		return sdk.GuardianDecision{Action: sdk.GuardianDecisionAllow}, nil
 	}
 
-	return cmd, nil
+	return tg.decideFn(ctx, req)
 }
 
-func (ts *testSandboxer) AllowWrite(path string) bool {
-	if ts.allowWriteFn != nil {
-		return ts.allowWriteFn(path)
-	}
-
-	return true
+func (tg *testGuardian) Resolve(context.Context, string, sdk.GuardianResolution) error {
+	return nil
 }
 
-func (ts *testSandboxer) AllowRead(path string) bool {
-	if ts.allowReadFn != nil {
-		return ts.allowReadFn(path)
-	}
-
-	return true
+func (tg *testGuardian) Snapshot(context.Context) (sdk.GuardianSnapshot, error) {
+	return sdk.GuardianSnapshot{}, nil
 }
 
 func TestConcurrentEditsToSameFileAreSerialized(t *testing.T) {
@@ -787,5 +835,3 @@ func TestExecuteMixedEndingsNormalizedToFirstDetected(t *testing.T) {
 	assert.Equal(t, "line1\r\nreplaced\r\nline3\r\n", string(data))
 }
 
-func (ts *testSandboxer) Mode() string   { return "auto" }
-func (ts *testSandboxer) SetMode(string) {}
